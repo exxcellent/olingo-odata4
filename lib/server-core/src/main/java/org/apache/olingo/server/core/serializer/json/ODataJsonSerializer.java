@@ -101,6 +101,7 @@ import tools.jackson.core.ObjectWriteContext;
 public class ODataJsonSerializer extends AbstractODataSerializer {
 
   private static final Map<Geospatial.Type, String> geoValueTypeToJsonName;
+  
   static {
     Map<Geospatial.Type, String> temp = new EnumMap<>(Geospatial.Type.class);
     temp.put(Geospatial.Type.POINT, Constants.ELEM_POINT);
@@ -118,6 +119,7 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
   private final boolean isODataMetadataFull;
   private IConstants constants;
   private ODataJsonInstanceAnnotationSerializer instanceAnnotSerializer;
+  private boolean keysMustBePresentInOutput = true;
 
   public ODataJsonSerializer(final ContentType contentType, final IConstants constants) {
     isIEEE754Compatible = ContentTypeHelper.isODataIEEE754Compatible(contentType);
@@ -135,6 +137,17 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
     instanceAnnotSerializer = new ODataJsonInstanceAnnotationSerializer(contentType, constants);
   }
 
+  /**
+   * Change behaviour of serializer: as default the serializer has the old Olingo behaviour forcing key
+   * attributes to be present in the result (output) independent of the a $select maybe not 
+   * requesting that attributes,
+   * Setting the value to <i>false</i> is switching to a more OData v4 compliant behaviour where such
+   * keys can be ignored in $select and result
+   */
+  protected void setKeysMustBePresentInOutput(boolean keysMustBePresentInOutput) {
+    this.keysMustBePresentInOutput = keysMustBePresentInOutput;
+  }
+  
   @Override
   public SerializerResult serviceDocument(final ServiceMetadata metadata, final String serviceRoot)
       throws SerializerException {
@@ -335,7 +348,7 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
     for (final Entity entity : entitySet) {
       if (onlyReference) {
         json.writeStartObject();
-        json.writeStringProperty(constants.getId(), getEntityId(entity, entityType, name));
+        json.writeStringProperty(constants.getId(), getEntityId(entity, entityType, name, true));
         json.writeEndObject();
       } else {
         writeEntity(metadata, entityType, entity, null, expand, toDepth, select, false, ancestors, name, json);
@@ -345,27 +358,43 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
   }
 
   /**
-   * Get the ascii representation of the entity id
-   * or thrown an {@link SerializerException} if id is <code>null</code>.
+   * Get the ascii representation of the entity id or thrown an {@link SerializerException} if id is <code>null</code>.
    *
    * @param entity the entity
    * @param entityType 
    * @param name 
-   * @return ascii representation of the entity id
+   * @return ascii representation of the entity id (or null if optional)
    */
-  private String getEntityId(Entity entity, EdmEntityType entityType, String name) throws SerializerException {
+  private String getEntityId(Entity entity, EdmEntityType entityType, String name, boolean forcePresence) 
+      throws SerializerException {
     if(entity != null && entity.getId() == null) {
       if(entityType == null || entityType.getKeyPredicateNames() == null 
           || name == null) {
         throw new SerializerException("Entity id is null.", SerializerException.MessageKeys.MISSING_ID);
-      }else{
+      } else if(!areAllKeyAttributesPresent(entity, entityType)) {
+        if(forcePresence) {
+          throw new SerializerException("Entity id is null.", SerializerException.MessageKeys.MISSING_ID);          
+        }
+        //avoid exception from missing id
+        return null;
+      } else {
         final UriHelper uriHelper = new UriHelperImpl(); 
         entity.setId(URI.create(name + '(' + uriHelper.buildKeyPredicate(entityType, entity) + ')'));
       }
     }
     return entity.getId().toASCIIString();
   }
-
+  
+  private boolean areAllKeyAttributesPresent(final Entity odataEntity, EdmEntityType entityType) {
+    final List<String> keyNames = entityType.getKeyPredicateNames();
+    for(String key: keyNames) {
+      if(odataEntity.getProperty(key) == null) {
+        return false;
+      }
+    }
+    return true;
+  }
+  
   private boolean areKeyPredicateNamesSelected(SelectOption select, EdmEntityType type) {
     if (select == null || ExpandSelectHelper.isAll(select)) {
       return true;
@@ -389,7 +418,7 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
       if (ancestors == null) {
         ancestors = new HashSet<>();
       }
-      cycle = !ancestors.add(getEntityId(entity, entityType, name));
+      cycle = !ancestors.add(getEntityId(entity, entityType, name, true));
     }
     try {
       json.writeStartObject();
@@ -418,14 +447,14 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
         }
       }
       if (cycle || onlyReference) {
-        json.writeStringProperty(constants.getId(), getEntityId(entity, entityType, name));
+        json.writeStringProperty(constants.getId(), getEntityId(entity, entityType, name, true));
       } else {
         final EdmEntityType resolvedType = resolveEntityType(metadata, entityType, entity.getType());
         if ((!isODataMetadataNone && !resolvedType.equals(entityType)) || isODataMetadataFull) {
           json.writeStringProperty(constants.getType(), "#" + entity.getType());
         }
         if ((!isODataMetadataNone && !areKeyPredicateNamesSelected(select, resolvedType)) || isODataMetadataFull) {
-          json.writeStringProperty(constants.getId(), getEntityId(entity, resolvedType, name));
+          json.writeStringProperty(constants.getId(), getEntityId(entity, resolvedType, name, false));
         }
         
         if (isODataMetadataFull) {
@@ -444,7 +473,7 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
       json.writeEndObject();
     } finally {
       if (expand != null && !cycle && ancestors != null) {
-        ancestors.remove(getEntityId(entity, entityType, name));
+        ancestors.remove(getEntityId(entity, entityType, name, true));
       }
     }
   }
@@ -516,7 +545,9 @@ public class ODataJsonSerializer extends AbstractODataSerializer {
     final boolean all = ExpandSelectHelper.isAll(select);
     final Set<String> selected = all ? new HashSet<>() :
         ExpandSelectHelper.getSelectedPropertyNames(select.getSelectItems());
-    addKeyPropertiesToSelected(selected, type);
+    if(keysMustBePresentInOutput) {
+      addKeyPropertiesToSelected(selected, type);      
+    }
     Set<List<String>> expandedPaths = ExpandSelectHelper.getExpandedItemsPath(expand);
     for (final String propertyName : type.getPropertyNames()) {
       if (all || selected.contains(propertyName)) {
